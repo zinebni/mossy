@@ -1,3 +1,4 @@
+import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -216,6 +217,9 @@ class DiscoveriesNotifier extends StateNotifier<AsyncValue<List<Discovery>>> {
     try {
       final discoveries = await _service.getDiscoveries(userId: _userId);
       state = AsyncValue.data(discoveries);
+      try {
+        _ref.read(userProfileProvider.notifier).reconcileWithDiscoveriesAndGarden();
+      } catch (_) {}
     } catch (e, st) {
       state = AsyncValue.error(e, st);
     }
@@ -669,8 +673,33 @@ class UserProfileNotifier extends StateNotifier<AsyncValue<UserProfile>> {
 
     try {
       final total = await _pointsService.getTotalPoints(user.id);
-      // Always prefer the LARGER of service total vs persisted total to prevent reset.
-      final bestTotal = total > user.totalPoints ? total : user.totalPoints;
+
+      int gardenMinPoints = 0;
+      try {
+        final garden = _ref.read(gardenStateProvider).value;
+        if (garden != null && garden.gardenLevel > 1) {
+          gardenMinPoints = GardenState.pointsForLevel(garden.gardenLevel);
+        }
+      } catch (_) {}
+
+      int discoveriesMinPoints = 0;
+      try {
+        final discoveries = _ref.read(discoveriesProvider).value;
+        if (discoveries != null && discoveries.isNotEmpty) {
+          for (final d in discoveries) {
+            discoveriesMinPoints += d.rarity.totalPoints;
+          }
+        }
+      } catch (_) {}
+
+      // Always prefer the LARGEST across all sources to prevent level / point reset.
+      final bestTotal = [
+        total,
+        user.totalPoints,
+        gardenMinPoints,
+        discoveriesMinPoints,
+      ].reduce(math.max);
+
       final updated = user.copyWith(
         totalPoints: bestTotal,
         explorerLevel: UserProfile.calculateLevel(bestTotal),
@@ -681,6 +710,11 @@ class UserProfileNotifier extends StateNotifier<AsyncValue<UserProfile>> {
           _ref.read(gardenStateProvider.notifier).syncWithPoints(bestTotal);
         } catch (_) {}
       }
+      if (bestTotal > user.totalPoints) {
+        try {
+          _ref.read(authProvider.notifier).syncPoints(bestTotal);
+        } catch (_) {}
+      }
     } catch (_) {
       if (mounted) {
         state = AsyncValue.data(user);
@@ -688,6 +722,51 @@ class UserProfileNotifier extends StateNotifier<AsyncValue<UserProfile>> {
           _ref.read(gardenStateProvider.notifier).syncWithPoints(user.totalPoints);
         } catch (_) {}
       }
+    }
+  }
+
+  /// Self-healing reconciliation triggered when garden or discoveries update.
+  Future<void> reconcileWithDiscoveriesAndGarden() async {
+    final current = state.value ?? _authUser ?? _ref.read(authProvider).user;
+    if (current == null) return;
+
+    int gardenMinPoints = 0;
+    try {
+      final garden = _ref.read(gardenStateProvider).value;
+      if (garden != null && garden.gardenLevel > 1) {
+        gardenMinPoints = GardenState.pointsForLevel(garden.gardenLevel);
+      }
+    } catch (_) {}
+
+    int discoveriesMinPoints = 0;
+    try {
+      final discoveries = _ref.read(discoveriesProvider).value;
+      if (discoveries != null && discoveries.isNotEmpty) {
+        for (final d in discoveries) {
+          discoveriesMinPoints += d.rarity.totalPoints;
+        }
+      }
+    } catch (_) {}
+
+    final reconciledPoints = [
+      current.totalPoints,
+      gardenMinPoints,
+      discoveriesMinPoints,
+    ].reduce(math.max);
+
+    if (reconciledPoints > current.totalPoints) {
+      final reconciledLevel = UserProfile.calculateLevel(reconciledPoints);
+      final updated = current.copyWith(
+        totalPoints: reconciledPoints,
+        explorerLevel: reconciledLevel,
+      );
+      if (mounted) state = AsyncValue.data(updated);
+      try {
+        _ref.read(authProvider.notifier).syncPoints(reconciledPoints);
+      } catch (_) {}
+      try {
+        _ref.read(gardenStateProvider.notifier).syncWithPoints(reconciledPoints);
+      } catch (_) {}
     }
   }
 

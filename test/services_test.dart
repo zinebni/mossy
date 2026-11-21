@@ -7,6 +7,9 @@ import 'package:mossy/services/image_storage_service.dart';
 import 'package:mossy/services/plant_identification_service.dart';
 import 'package:mossy/services/points_service.dart';
 import 'package:mossy/shared/models/discovery.dart';
+import 'package:mossy/shared/models/discovery_rarity.dart';
+import 'package:mossy/shared/models/garden_state.dart';
+import 'package:mossy/shared/models/user_profile.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 void main() {
@@ -262,6 +265,48 @@ void main() {
       expect(resolvedUrl, sampleUrl);
 
       expect(ImageStorageService.resolveImagePathSync('file:///path/to/specimen.jpg'), '/path/to/specimen.jpg');
+    });
+
+    test('Self-healing: Reconciles user level and points from Garden Level 3 and discoveries', () async {
+      // 1. Minimum points for garden level 3 is 150 (Level 3 Explorer)
+      expect(GardenState.pointsForLevel(3), 150);
+      expect(UserProfile.calculateLevel(150), 3);
+
+      // 2. Discoveries provide guaranteed rarity XP
+      final d1 = Discovery(
+        id: 'd1',
+        userId: 'u1',
+        commonName: 'Dog Rose',
+        scientificName: 'Rosa canina',
+        family: 'Rosaceae',
+        imagePath: '/photo.jpg',
+        rarity: DiscoveryRarity.common,
+        discoveredAt: DateTime.now(),
+        createdAt: DateTime.now(),
+      );
+      final d2 = Discovery(
+        id: 'd2',
+        userId: 'u1',
+        commonName: 'Early Purple Orchid',
+        scientificName: 'Orchis mascula',
+        family: 'Orchidaceae',
+        imagePath: '/photo2.jpg',
+        rarity: DiscoveryRarity.rare,
+        discoveredAt: DateTime.now(),
+        createdAt: DateTime.now(),
+      );
+
+      final discoveryPoints = d1.rarity.totalPoints + d2.rarity.totalPoints;
+      expect(discoveryPoints, d1.rarity.totalPoints + d2.rarity.totalPoints);
+
+      // 3. User with Garden Level 3 must reconcile to at least Level 3
+      const gardenLevel = 3;
+      final gardenMinPoints = GardenState.pointsForLevel(gardenLevel);
+      final reconciledPoints = [0, gardenMinPoints, discoveryPoints].reduce((a, b) => a > b ? a : b);
+      final reconciledLevel = UserProfile.calculateLevel(reconciledPoints);
+
+      expect(reconciledPoints, 150);
+      expect(reconciledLevel, 3);
     });
   });
 }

@@ -1,15 +1,16 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:supabase_flutter/supabase_flutter.dart' as supa;
-import '../../services/achievement_service.dart';
 import '../../services/discovery_service.dart';
 import '../../services/garden_service.dart';
 import '../../services/points_service.dart';
-import '../../services/quest_service.dart';
 import '../../services/supabase_service.dart';
+import '../models/discovery_rarity.dart';
+import '../models/garden_state.dart';
 import '../models/user_profile.dart';
 
 /// Represents the current authentication state of the application.
@@ -93,7 +94,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
       final session = data.session;
       if (session != null) {
         await _loadUserProfile(session.user.id);
-      } else {
+      } else if (data.event == supa.AuthChangeEvent.signedOut) {
         await _clearPersistedSession();
         if (mounted) {
           state = state.copyWith(clearUser: true, isDemoMode: false);
@@ -105,10 +106,8 @@ class AuthNotifier extends StateNotifier<AuthState> {
     if (currentUser != null) {
       await _loadUserProfile(currentUser.id);
     } else {
-      await _clearPersistedSession();
-      if (!_userActionOccurred && mounted) {
-        state = state.copyWith(clearUser: true, isDemoMode: false);
-      }
+      // Do not prematurely wipe cached session on launch while Supabase restores tokens
+      await _restorePersistedSession();
     }
   }
 
@@ -179,7 +178,7 @@ class AuthNotifier extends StateNotifier<AuthState> {
   Future<void> _loadUserProfile(String userId) async {
     state = state.copyWith(isLoading: true, clearError: true);
     try {
-      // Read the locally persisted session first so we can protect accumulated points.
+      // 1. Read locally stored points across all cache layers
       int localPoints = 0;
       try {
         final prefs = await SharedPreferences.getInstance();
@@ -190,47 +189,117 @@ class AuthNotifier extends StateNotifier<AuthState> {
             localPoints = (sessionData['total_points'] as int?) ?? 0;
           }
         }
+        final ledgerPoints = await DemoPointsService().getTotalPoints(userId);
+        if (ledgerPoints > localPoints) localPoints = ledgerPoints;
       } catch (_) {}
 
+      // 2. Discover local minimum points from user's garden and collection
+      int localGardenMin = 0;
+      try {
+        final localGarden = await DemoGardenService().getGardenState(userId);
+        if (localGarden.gardenLevel > 1) {
+          localGardenMin = GardenState.pointsForLevel(localGarden.gardenLevel);
+        }
+      } catch (_) {}
+
+      int localDiscoveriesMin = 0;
+      try {
+        final localDisc = await LocalDiscoveryStore.loadForUser(userId);
+        for (final d in localDisc) {
+          localDiscoveriesMin += d.rarity.totalPoints;
+        }
+      } catch (_) {}
+
+      // 3. Query remote database
       final response = await _supabaseService
           .from('profiles')
           ?.select()
           .eq('id', userId)
           .maybeSingle();
 
-      if (response != null) {
-        final dbProfile = UserProfile.fromJson(response);
-        // Use the MAXIMUM of DB points and locally stored points to prevent reset.
-        final mergedPoints = dbProfile.totalPoints > localPoints ? dbProfile.totalPoints : localPoints;
-        final profile = dbProfile.copyWith(
-          totalPoints: mergedPoints,
-          explorerLevel: UserProfile.calculateLevel(mergedPoints),
-        );
-        await _persistSession(profile);
-        if (mounted) {
-          state = state.copyWith(user: profile, isLoading: false, isDemoMode: false);
+      int remoteGardenMin = 0;
+      try {
+        final gRes = await _supabaseService.from('garden_states')?.select('garden_level').eq('user_id', userId).maybeSingle();
+        final gLvl = (gRes?['garden_level'] as num?)?.toInt() ?? 0;
+        if (gLvl > 1) {
+          remoteGardenMin = GardenState.pointsForLevel(gLvl);
         }
-        // If local points are ahead of DB, sync them back to Supabase.
-        if (localPoints > dbProfile.totalPoints) {
-          _supabaseService.from('profiles')?.update({
-            'total_points': mergedPoints,
-            'explorer_level': UserProfile.calculateLevel(mergedPoints),
-          }).eq('id', userId).then((_) {}).catchError((e) {
-            debugPrint('[Mossy] Failed to sync local points to Supabase: $e');
+      } catch (_) {}
+
+      int remoteDiscoveriesMin = 0;
+      try {
+        final List<dynamic>? dRes = await _supabaseService.from('discoveries')?.select('rarity').eq('user_id', userId);
+        if (dRes != null && dRes.isNotEmpty) {
+          for (final d in dRes) {
+            final rStr = d is Map ? d['rarity']?.toString() : null;
+            final r = DiscoveryRarity.tryParse(rStr) ?? DiscoveryRarity.common;
+            remoteDiscoveriesMin += r.totalPoints;
+          }
+        }
+      } catch (_) {}
+
+      int remoteLedgerSum = 0;
+      try {
+        final List<dynamic>? pRes = await _supabaseService.from('points_ledger')?.select('points').eq('user_id', userId);
+        if (pRes != null && pRes.isNotEmpty) {
+          for (final entry in pRes) {
+            final pts = entry is Map ? entry['points'] : null;
+            if (pts is num) {
+              remoteLedgerSum += pts.toInt();
+            }
+          }
+        }
+      } catch (_) {}
+
+      final dbProfile = response != null ? UserProfile.fromJson(response) : null;
+      final dbPoints = dbProfile?.totalPoints ?? 0;
+
+      // Reconcile across all persistent sources: points & level never regress to 0
+      final mergedPoints = [
+        dbPoints,
+        localPoints,
+        localGardenMin,
+        remoteGardenMin,
+        localDiscoveriesMin,
+        remoteDiscoveriesMin,
+        remoteLedgerSum,
+      ].reduce(math.max);
+
+      final mergedLevel = UserProfile.calculateLevel(mergedPoints);
+
+      final profile = (dbProfile ?? UserProfile(
+        id: userId,
+        username: _supabaseService.auth?.currentUser?.email?.split('@').first ?? 'Explorer',
+        totalPoints: mergedPoints,
+        explorerLevel: mergedLevel,
+        createdAt: DateTime.now(),
+      )).copyWith(
+        totalPoints: mergedPoints,
+        explorerLevel: mergedLevel,
+      );
+
+      await _persistSession(profile);
+      if (mounted) {
+        state = state.copyWith(user: profile, isLoading: false, isDemoMode: false);
+      }
+
+      // If reconciled points exceed DB points, heal Supabase via RPC or update
+      if (mergedPoints > dbPoints) {
+        final client = _supabaseService.client;
+        if (client != null) {
+          final diff = mergedPoints - dbPoints;
+          client.rpc('award_points_to_user', params: {
+            'p_user_id': userId,
+            'p_points': diff,
+            'p_reason': 'profile_reconciliation',
+            'p_reference_id': 'heal_${userId}_$mergedPoints',
+          }).then((_) {}).catchError((e) {
+            debugPrint('[Mossy] Notice healing via RPC: $e. Using direct update fallback.');
+            _supabaseService.from('profiles')?.update({
+              'total_points': mergedPoints,
+              'explorer_level': mergedLevel,
+            }).eq('id', userId).then((_) {}).catchError((_) {});
           });
-        }
-      } else {
-        // No DB row yet — create a base profile, preserving any locally accumulated points.
-        final newProfile = UserProfile(
-          id: userId,
-          username: _supabaseService.auth?.currentUser?.email?.split('@').first ?? 'Explorer',
-          totalPoints: localPoints,
-          explorerLevel: UserProfile.calculateLevel(localPoints),
-          createdAt: DateTime.now(),
-        );
-        await _persistSession(newProfile);
-        if (mounted) {
-          state = state.copyWith(user: newProfile, isLoading: false, isDemoMode: false);
         }
       }
     } catch (e) {
@@ -531,6 +600,40 @@ class AuthNotifier extends StateNotifier<AuthState> {
     );
     state = state.copyWith(user: updated);
     _persistSession(updated);
+    _updateOfflineUserStore(updated);
+  }
+
+  /// Syncs total points in user state (never decreasing).
+  void syncPoints(int totalPoints) {
+    if (state.user == null) return;
+    if (totalPoints <= state.user!.totalPoints) return;
+    final updated = state.user!.copyWith(
+      totalPoints: totalPoints,
+      explorerLevel: UserProfile.calculateLevel(totalPoints),
+    );
+    state = state.copyWith(user: updated);
+    _persistSession(updated);
+    _updateOfflineUserStore(updated);
+  }
+
+  Future<void> _updateOfflineUserStore(UserProfile profile) async {
+    try {
+      final prefs = await SharedPreferences.getInstance();
+      final storeStr = prefs.getString(_usersStoreKey);
+      if (storeStr != null && storeStr.isNotEmpty) {
+        final Map<String, dynamic> users = jsonDecode(storeStr);
+        bool changed = false;
+        users.forEach((key, val) {
+          if (val is Map && val['id'] == profile.id) {
+            val['profile'] = profile.toJson();
+            changed = true;
+          }
+        });
+        if (changed) {
+          await prefs.setString(_usersStoreKey, jsonEncode(users));
+        }
+      }
+    } catch (_) {}
   }
 
   @override
@@ -545,17 +648,10 @@ final authProvider = StateNotifierProvider<AuthNotifier, AuthState>((ref) {
   final supabaseService = SupabaseService.instance;
   final notifier = AuthNotifier(supabaseService);
   notifier.onPurgeUserData = (userId) async {
-    if (userId != null && userId.isNotEmpty) {
-      await LocalDiscoveryStore.clearUser(userId);
-      // Clear persisted points ledger for this user
-      await DemoPointsService().clearUser(userId);
-      // Clear persisted garden state for this user
-      await DemoGardenService().clearUser(userId);
-      // Clear persisted achievements for this user
-      await DemoAchievementService().clearUser(userId);
-    }
+    // Note: Do not purge per-user cached stores on standard sign-out.
+    // Preserving per-user data keyed by userId protects accumulated progress
+    // and points if the user signs back in, while keeping strict user isolation.
     await LocalDiscoveryStore.clearAll();
-    await LocalQuestService().clearAll();
   };
   return notifier;
 });

@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:math' as math;
 import 'package:flutter/foundation.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import '../shared/models/points_entry.dart';
@@ -130,6 +131,7 @@ class SupabasePointsService implements PointsService {
       return await _demoFallback.getTotalPoints(userId);
     }
 
+    int dbPoints = 0;
     try {
       final response = await _supabaseService
           .from('profiles')!
@@ -138,16 +140,34 @@ class SupabasePointsService implements PointsService {
           .maybeSingle();
 
       if (response != null && response['total_points'] != null) {
-        final dbPoints = (response['total_points'] as num).toInt();
-        // Also get locally cached points (in case DB is behind)
-        final localPoints = await _demoFallback.getTotalPoints(userId);
-        return dbPoints > localPoints ? dbPoints : localPoints;
+        dbPoints = (response['total_points'] as num).toInt();
       }
-      return await _demoFallback.getTotalPoints(userId);
     } catch (e) {
-      debugPrint('[Mossy] Supabase getTotalPoints failed: $e. Falling back to demo.');
-      return await _demoFallback.getTotalPoints(userId);
+      debugPrint('[Mossy] Supabase getTotalPoints profile query notice: $e');
     }
+
+    // Check points ledger in Supabase if dbPoints is 0 or low
+    try {
+      final List<dynamic> ledger = await _supabaseService
+          .from('points_ledger')!
+          .select('points')
+          .eq('user_id', userId);
+      if (ledger.isNotEmpty) {
+        int ledgerSum = 0;
+        for (final row in ledger) {
+          final pts = row is Map ? row['points'] : null;
+          if (pts is num) {
+            ledgerSum += pts.toInt();
+          }
+        }
+        if (ledgerSum > dbPoints) {
+          dbPoints = ledgerSum;
+        }
+      }
+    } catch (_) {}
+
+    final localPoints = await _demoFallback.getTotalPoints(userId);
+    return math.max(dbPoints, localPoints);
   }
 
   @override
@@ -184,7 +204,37 @@ class SupabasePointsService implements PointsService {
       return await _demoFallback.awardPoints(userId, points, reason, referenceId: referenceId);
     }
 
-    // Award via Edge Function if available; fall back to direct DB update + local cache.
+    // Always update local cache immediately so client is responsive and offline-protected
+    final localEntry = await _demoFallback.awardPoints(userId, points, reason, referenceId: referenceId);
+
+    // 1. Primary: Use Postgres RPC 'award_points_to_user' (SECURITY DEFINER stored proc)
+    // This correctly bypasses client-update restrictions and safely updates profiles & points_ledger.
+    try {
+      final client = _supabaseService.client;
+      if (client != null) {
+        final rpcResult = await client.rpc('award_points_to_user', params: {
+          'p_user_id': userId,
+          'p_points': points,
+          'p_reason': reason,
+          'p_reference_id': referenceId,
+        });
+        if (rpcResult != null) {
+          final ledgerId = rpcResult is Map ? rpcResult['ledger_id']?.toString() : null;
+          return PointsEntry(
+            id: ledgerId ?? localEntry.id,
+            userId: userId,
+            points: points,
+            reason: reason,
+            referenceId: referenceId,
+            createdAt: DateTime.now(),
+          );
+        }
+      }
+    } catch (e) {
+      debugPrint('[Mossy] award_points_to_user RPC notice: $e');
+    }
+
+    // 2. Secondary: Edge Function if available
     try {
       final response = await _supabaseService.invokeFunction(
         'award-points',
@@ -197,27 +247,24 @@ class SupabasePointsService implements PointsService {
       );
 
       if (response != null && response['entry'] != null) {
-        // Also update local cache so offline reads are correct
-        await _demoFallback.awardPoints(userId, points, reason, referenceId: referenceId);
         return PointsEntry.fromJson(response['entry'] as Map<String, dynamic>);
       }
     } catch (e) {
-      debugPrint('[Mossy] Supabase award-points Edge Function failed: $e. Using direct DB update.');
+      debugPrint('[Mossy] Supabase award-points Edge Function notice: $e');
     }
 
-    // Fallback: award locally + directly increment profiles.total_points in Supabase
-    final entry = await _demoFallback.awardPoints(userId, points, reason, referenceId: referenceId);
+    // 3. Fallback: direct table update
     try {
-      // Use Postgres RPC increment to avoid race conditions
       final newTotal = await _demoFallback.getTotalPoints(userId);
       await _supabaseService.from('profiles')?.update({
         'total_points': newTotal,
         'explorer_level': _calculateLevel(newTotal),
       }).eq('id', userId);
     } catch (e) {
-      debugPrint('[Mossy] Supabase direct profiles update failed: $e. Points are stored locally.');
+      debugPrint('[Mossy] Supabase direct profiles update notice: $e');
     }
-    return entry;
+
+    return localEntry;
   }
 
   /// Mirror of UserProfile.calculateLevel — keep in sync.
