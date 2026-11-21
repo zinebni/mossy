@@ -221,14 +221,42 @@ class DiscoveriesNotifier extends StateNotifier<AsyncValue<List<Discovery>>> {
     }
   }
 
+  /// Finds an existing discovery matching the species name for the current user.
+  Discovery? findExisting(String scientificName, {String commonName = ''}) {
+    final list = state.value ?? [];
+    final key = Discovery.makeSpeciesKey(scientificName: scientificName, commonName: commonName);
+    if (key.isEmpty) return null;
+    for (final d in list) {
+      if (d.userId == _userId && d.speciesKey == key) {
+        return d;
+      }
+    }
+    return null;
+  }
+
   Future<void> addDiscovery(Discovery discovery) async {
     final previousState = state;
     try {
+      final currentList = state.value ?? [];
+      final key = discovery.speciesKey;
+      final existingIndex = currentList.indexWhere(
+        (d) => d.userId == discovery.userId &&
+            (d.id == discovery.id || (key.isNotEmpty && d.speciesKey == key)),
+      );
+
       final saved = await _service.saveDiscovery(discovery);
       if (!mounted) return;
-      final currentList = state.value ?? [];
-      final updatedList = [saved, ...currentList.where((d) => d.id != saved.id)];
-      state = AsyncValue.data(updatedList);
+
+      List<Discovery> updatedList;
+      if (existingIndex >= 0) {
+        updatedList = List.of(currentList);
+        updatedList[existingIndex] = saved;
+        state = AsyncValue.data(updatedList);
+        return; // Safe save: duplicate detection does not award duplicate quest or milestone XP!
+      } else {
+        updatedList = [saved, ...currentList.where((d) => d.id != saved.id)];
+        state = AsyncValue.data(updatedList);
+      }
 
       // Quest integration — non-critical: a failure must not break the save.
       try {

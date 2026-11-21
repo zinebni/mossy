@@ -20,8 +20,16 @@ void main() {
       expect(RarityEngine.assign(scientificName: 'Rosa gallica', family: 'Rosaceae'),
           RarityEngine.assign(scientificName: 'rosa gallica', family: 'Rosaceae'));
       expect(RarityEngine.assign(scientificName: 'Bellis perennis'), DiscoveryRarity.common);
+      expect(RarityEngine.assign(scientificName: 'Lavandula angustifolia'), DiscoveryRarity.common);
+      expect(RarityEngine.assign(scientificName: 'Rosa canina'), DiscoveryRarity.common);
+      expect(RarityEngine.assign(scientificName: 'Monstera deliciosa'), DiscoveryRarity.common);
       expect(RarityEngine.assign(scientificName: 'Whatever x', family: 'Orchidaceae').index,
           greaterThanOrEqualTo(DiscoveryRarity.rare.index));
+      // Plants in widespread families never exceed uncommon
+      expect(RarityEngine.assign(scientificName: 'Random weed', family: 'Asteraceae').index,
+          lessThanOrEqualTo(DiscoveryRarity.uncommon.index));
+      expect(RarityEngine.assign(scientificName: 'Garden mint', family: 'Lamiaceae').index,
+          lessThanOrEqualTo(DiscoveryRarity.uncommon.index));
     });
 
     test('rarer tiers award strictly more XP', () {

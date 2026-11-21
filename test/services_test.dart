@@ -169,6 +169,93 @@ void main() {
       expect(found, isNull);
     });
 
+    test('findExistingDiscovery matches normalized species and preserves strict user isolation', () async {
+      final service = DemoDiscoveryService();
+      final now = DateTime.now();
+
+      final userA = 'user-alpha';
+      final userB = 'user-beta';
+
+      final daisyA = Discovery(
+        id: 'daisy-a1',
+        userId: userA,
+        commonName: 'Common Daisy',
+        scientificName: 'Bellis perennis',
+        family: 'Asteraceae',
+        imagePath: '/photos/daisy.jpg',
+        discoveredAt: now.subtract(const Duration(days: 5)),
+        createdAt: now.subtract(const Duration(days: 5)),
+      );
+
+      await service.saveDiscovery(daisyA);
+
+      // 1. Matches exact scientific name
+      final match1 = await service.findExistingDiscovery(
+        userId: userA,
+        scientificName: 'Bellis perennis',
+      );
+      expect(match1, isNotNull);
+      expect(match1!.id, 'daisy-a1');
+
+      // 2. Matches normalized casing and whitespace
+      final match2 = await service.findExistingDiscovery(
+        userId: userA,
+        scientificName: '  BELLIS   perennis  ',
+      );
+      expect(match2, isNotNull);
+
+      // 3. Matches with authority suffix (e.g. ' L.')
+      final match3 = await service.findExistingDiscovery(
+        userId: userA,
+        scientificName: 'Bellis perennis L.',
+      );
+      expect(match3, isNotNull);
+
+      // 4. Strict user isolation: userB should NOT have daisy in their collection
+      final matchUserB = await service.findExistingDiscovery(
+        userId: userB,
+        scientificName: 'Bellis perennis',
+      );
+      expect(matchUserB, isNull);
+
+      // 5. Fallback to normalized common name when scientific name is empty
+      final unnamedA = Discovery(
+        id: 'unnamed-a',
+        userId: userA,
+        commonName: 'Pâquerette sauvage',
+        scientificName: '',
+        family: 'Asteraceae',
+        imagePath: '/photos/wild.jpg',
+        discoveredAt: now,
+        createdAt: now,
+      );
+      await service.saveDiscovery(unnamedA);
+
+      final matchCommon = await service.findExistingDiscovery(
+        userId: userA,
+        scientificName: '',
+        commonName: 'paquerette sauvage',
+      );
+      expect(matchCommon, isNotNull);
+      expect(matchCommon!.id, 'unnamed-a');
+
+      // 6. Deduplication prevents duplicates added days apart
+      final daisyA2 = Discovery(
+        id: 'daisy-a2',
+        userId: userA,
+        commonName: 'Lawn Daisy',
+        scientificName: 'bellis perennis',
+        family: 'Asteraceae',
+        imagePath: '/photos/daisy2.jpg',
+        discoveredAt: now,
+        createdAt: now,
+      );
+      final countBefore = await service.getDiscoveryCount(userId: userA);
+      await service.saveDiscovery(daisyA2);
+      final countAfter = await service.getDiscoveryCount(userId: userA);
+      expect(countAfter, countBefore);
+    });
+
     test('ImageStorageService resolves URLs and cleans file path prefixes', () async {
       const sampleUrl = 'https://images.unsplash.com/photo-sample.jpg';
       final resolvedUrl = await ImageStorageService.resolveImagePath(sampleUrl);

@@ -8,6 +8,11 @@ import 'supabase_service.dart';
 abstract class DiscoveryService {
   Future<List<Discovery>> getDiscoveries({String? userId, bool? favoritesOnly});
   Future<Discovery?> getDiscoveryById(String id);
+  Future<Discovery?> findExistingDiscovery({
+    required String userId,
+    required String scientificName,
+    String commonName = '',
+  });
   Future<Discovery> saveDiscovery(Discovery discovery);
   Future<Discovery> updateDiscovery(Discovery discovery);
   Future<void> deleteDiscovery(String id);
@@ -154,16 +159,34 @@ class DemoDiscoveryService implements DiscoveryService {
   }
 
   @override
+  Future<Discovery?> findExistingDiscovery({
+    required String userId,
+    required String scientificName,
+    String commonName = '',
+  }) async {
+    if (userId.isEmpty) return null;
+    final list = await _ensureLoaded(userId);
+    final key = Discovery.makeSpeciesKey(scientificName: scientificName, commonName: commonName);
+    if (key.isEmpty) return null;
+    try {
+      return list.firstWhere(
+        (d) => d.userId == userId && d.speciesKey == key,
+      );
+    } catch (_) {
+      return null;
+    }
+  }
+
+  @override
   Future<Discovery> saveDiscovery(Discovery discovery) async {
     final userId = discovery.userId;
     if (userId.isEmpty) return discovery;
 
     final list = await _ensureLoaded(userId);
+    final key = discovery.speciesKey;
     final index = list.indexWhere((d) =>
-        d.id == discovery.id ||
-        (d.scientificName.toLowerCase() == discovery.scientificName.toLowerCase() &&
-         d.userId == discovery.userId &&
-         d.discoveredAt.difference(discovery.discoveredAt).abs().inSeconds < 15));
+        d.userId == userId &&
+        (d.id == discovery.id || (key.isNotEmpty && d.speciesKey == key)));
     if (index >= 0) {
       list[index] = discovery;
     } else {
@@ -309,6 +332,37 @@ class SupabaseDiscoveryService implements DiscoveryService {
   }
 
   @override
+  Future<Discovery?> findExistingDiscovery({
+    required String userId,
+    required String scientificName,
+    String commonName = '',
+  }) async {
+    final key = Discovery.makeSpeciesKey(scientificName: scientificName, commonName: commonName);
+    if (key.isEmpty || userId.isEmpty) return null;
+
+    final local = await _demoFallback.findExistingDiscovery(
+      userId: userId,
+      scientificName: scientificName,
+      commonName: commonName,
+    );
+    if (local != null) return local;
+
+    if (!_canUseSupabase) return null;
+
+    try {
+      final list = await getDiscoveries(userId: userId);
+      for (final d in list) {
+        if (d.userId == userId && d.speciesKey == key) {
+          return d;
+        }
+      }
+    } catch (e) {
+      debugPrint('[Mossy] Supabase findExistingDiscovery error: $e');
+    }
+    return null;
+  }
+
+  @override
   Future<Discovery> saveDiscovery(Discovery discovery) async {
     // 1. Immediately persist locally so finds are never lost
     final saved = await _demoFallback.saveDiscovery(discovery);
@@ -320,7 +374,17 @@ class SupabaseDiscoveryService implements DiscoveryService {
     // 2. Sync to Supabase PostgreSQL when user is authenticated with a valid UUID
     try {
       final currentUser = _supabaseService.auth!.currentUser!;
-      final payload = discovery.copyWith(userId: currentUser.id).toJson(includeRarity: false);
+      final existing = await findExistingDiscovery(
+        userId: currentUser.id,
+        scientificName: discovery.scientificName,
+        commonName: discovery.commonName,
+      );
+
+      final targetDiscovery = existing != null
+          ? discovery.copyWith(id: existing.id, userId: currentUser.id)
+          : discovery.copyWith(userId: currentUser.id);
+
+      final payload = targetDiscovery.toJson(includeRarity: false);
 
       final response = await _supabaseService
           .from('discoveries')!

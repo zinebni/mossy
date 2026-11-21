@@ -55,6 +55,39 @@ class Discovery {
 
   bool get hasLocation => latitude != null && longitude != null;
 
+  /// Generates a normalized species key for matching and duplicate detection.
+  /// Uses normalized scientific name if present, or falls back to normalized common name.
+  static String makeSpeciesKey({required String scientificName, String commonName = ''}) {
+    final sci = _normalizeBotanicalName(scientificName);
+    if (sci.isNotEmpty) return sci;
+    return _normalizeBotanicalName(commonName);
+  }
+
+  static String _normalizeBotanicalName(String? name) {
+    if (name == null) return '';
+    var s = name.trim().toLowerCase();
+    const accents = {
+      'é': 'e', 'è': 'e', 'ê': 'e', 'ë': 'e',
+      'à': 'a', 'â': 'a', 'ä': 'a',
+      'î': 'i', 'ï': 'i',
+      'ô': 'o', 'ö': 'o',
+      'û': 'u', 'ù': 'u', 'ü': 'u',
+      'ç': 'c',
+      'ñ': 'n',
+    };
+    accents.forEach((k, v) => s = s.replaceAll(k, v));
+    s = s.replaceAll(RegExp(r'\s+[a-z]\.?$'), '');
+    s = s.replaceAll(RegExp(r'[^a-z0-9\s]'), ' ');
+    return s.replaceAll(RegExp(r'\s+'), ' ').trim();
+  }
+
+  String get speciesKey => makeSpeciesKey(scientificName: scientificName, commonName: commonName);
+
+  bool matchesSpecies({required String scientificName, String commonName = ''}) {
+    final otherKey = makeSpeciesKey(scientificName: scientificName, commonName: commonName);
+    return speciesKey.isNotEmpty && otherKey.isNotEmpty && speciesKey == otherKey;
+  }
+
   String get confidenceLabel {
     if (identificationScore >= 0.7) return 'Very Likely';
     if (identificationScore >= 0.4) return 'Likely';

@@ -735,6 +735,9 @@ class _IdentificationResultScreenState extends ConsumerState<_IdentificationResu
   String _statusMessage = 'Examining specimen...';
   int _msgIndex = 0;
   Timer? _msgTimer;
+  DiscoveryRarity? _resolvedRarity;
+  Discovery? _existingDiscovery;
+  bool _isCheckingDuplicate = true;
 
   static const List<String> _loreMessagesEn = [
     '🌿 Plant spotted! Mossy is examining your specimen...',
@@ -765,16 +768,59 @@ class _IdentificationResultScreenState extends ConsumerState<_IdentificationResu
       SoundService.instance.playRecognitionSound().catchError((_) {});
       HapticFeedback.mediumImpact().catchError((_) {});
 
-      // 2. Start cycling friendly wisdom generation messages
-      _startCyclingMessages();
-
-      // 3. Automatically craft wisdom & save discovery without manual button tap
+      // 2. Check for duplicate discovery before crafting or saving
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && !_isSaving && !_isSaved) {
-          _saveDiscovery(candidate);
+        if (mounted) {
+          _checkDuplicateAndProceed(candidate);
         }
       });
+    } else {
+      _isCheckingDuplicate = false;
     }
+  }
+
+  Future<void> _checkDuplicateAndProceed(PlantCandidate candidate) async {
+    final auth = ref.read(authProvider);
+    final currentUser = SupabaseService.instance.auth?.currentUser;
+    final userId = currentUser?.id ?? auth.user?.id ?? 'guest-user';
+
+    // 1. In-memory check against loaded discoveries for this user
+    Discovery? existing = ref.read(discoveriesProvider.notifier).findExisting(
+      candidate.scientificName,
+      commonName: candidate.commonName,
+    );
+
+    // 2. Fallback check against persistent service if not in memory
+    if (existing == null) {
+      try {
+        final discoveryService = ref.read(discoveryServiceProvider);
+        existing = await discoveryService.findExistingDiscovery(
+          userId: userId,
+          scientificName: candidate.scientificName,
+          commonName: candidate.commonName,
+        );
+      } catch (e) {
+        debugPrint('[Mossy] Duplicate check query error: $e');
+      }
+    }
+
+    if (!mounted) return;
+
+    if (existing != null) {
+      // Plant already in collection: present friendly feedback without duplicate save or XP
+      setState(() {
+        _existingDiscovery = existing;
+        _isCheckingDuplicate = false;
+      });
+      return;
+    }
+
+    // Genuinely new species: begin message cycle and craft discovery
+    setState(() {
+      _isCheckingDuplicate = false;
+    });
+    _startCyclingMessages();
+    _saveDiscovery(candidate);
   }
 
   void _startCyclingMessages() {
@@ -793,7 +839,7 @@ class _IdentificationResultScreenState extends ConsumerState<_IdentificationResu
   }
 
   Future<void> _saveDiscovery(PlantCandidate candidate) async {
-    if (_isSaving || _isSaved) return;
+    if (_isSaving || _isSaved || _existingDiscovery != null) return;
 
     setState(() {
       _isSaving = true;
@@ -807,7 +853,25 @@ class _IdentificationResultScreenState extends ConsumerState<_IdentificationResu
       final userId = currentUser?.id ?? auth.user?.id ?? 'guest-user';
       final aiService = ref.read(aiContentServiceProvider);
       final discoveryNotifier = ref.read(discoveriesProvider.notifier);
+      final discoveryService = ref.read(discoveryServiceProvider);
       final imageStorage = ref.read(imageStorageServiceProvider);
+
+      // Final concurrency duplicate check
+      final duplicateCheck = await discoveryService.findExistingDiscovery(
+        userId: userId,
+        scientificName: candidate.scientificName,
+        commonName: candidate.commonName,
+      );
+      if (duplicateCheck != null) {
+        if (mounted) {
+          setState(() {
+            _existingDiscovery = duplicateCheck;
+            _isSaving = false;
+          });
+        }
+        return;
+      }
+
       final discoveryId = const Uuid().v4();
 
       // 1. Copy high-res image to persistent documents directory
@@ -829,17 +893,31 @@ class _IdentificationResultScreenState extends ConsumerState<_IdentificationResu
       }
 
       // 3. Generate structured botanical lore from Gemini
+      final currentLocale = ref.read(localeProvider);
+      final isFr = currentLocale.languageCode == 'fr';
       if (mounted) {
-        setState(() => _statusMessage = 'Consulting Gemini botanical wisdom...');
+        setState(() => _statusMessage = isFr
+            ? 'Consultation de la sagesse botanique...'
+            : 'Consulting Gemini botanical wisdom...');
       }
 
-      final currentLocale = ref.read(localeProvider);
       final aiContent = await aiService.generateContent(
         candidate.scientificName,
         candidate.commonName,
         candidate.family,
         currentLocale.languageCode,
       );
+
+      // Final rarity: Gemini AI decides the tier; if missing/invalid, safe fallback guarantees
+      // everyday species are common and lookups never hand out premature or false rare+ tiers.
+      final finalRarity = aiContent.rarity ??
+          RarityEngine.safeFallback(scientificName: candidate.scientificName);
+
+      if (mounted) {
+        setState(() {
+          _resolvedRarity = finalRarity;
+        });
+      }
 
       // 3b. Capture real device GPS coordinates (optional & non-blocking)
       double? latitude;
@@ -859,7 +937,9 @@ class _IdentificationResultScreenState extends ConsumerState<_IdentificationResu
 
       // 4. Construct complete Discovery entry
       if (mounted) {
-        setState(() => _statusMessage = 'Recording in your Nature Journal...');
+        setState(() => _statusMessage = isFr
+            ? 'Enregistrement dans votre Journal de Nature...'
+            : 'Recording in your Nature Journal...');
       }
 
       final discovery = Discovery(
@@ -875,12 +955,7 @@ class _IdentificationResultScreenState extends ConsumerState<_IdentificationResu
         longitude: longitude,
         identificationScore: candidate.score,
         aiContent: aiContent,
-        // Gemini decides the tier; invalid/missing -> deterministic engine.
-        rarity: aiContent.rarity ??
-            RarityEngine.assign(
-              scientificName: candidate.scientificName,
-              family: candidate.family,
-            ),
+        rarity: finalRarity,
       );
       final rarity = discovery.rarity;
       final earnedPoints = rarity.totalPoints;
@@ -1014,10 +1089,48 @@ class _IdentificationResultScreenState extends ConsumerState<_IdentificationResu
       );
     }
 
-    final candidateRarity = RarityEngine.assign(
-      scientificName: candidate.scientificName,
-      family: candidate.family,
-    );
+    if (_existingDiscovery != null) {
+      return _buildAlreadyInCollectionScreen(context, candidate, _existingDiscovery!, isFr);
+    }
+
+    if (_isCheckingDuplicate) {
+      return Scaffold(
+        backgroundColor: AppColors.cream,
+        appBar: AppBar(
+          backgroundColor: AppColors.cream,
+          elevation: 0,
+          leading: IconButton(
+            icon: const Icon(Icons.arrow_back_rounded, color: AppColors.darkGreen),
+            onPressed: () => ref.read(exploreProvider.notifier).reset(),
+          ),
+        ),
+        body: Center(
+          child: Column(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              const MascotWithAccessory(
+                expression: MascotExpression.curious,
+                accessory: MascotAccessory.magnifyingGlass,
+                size: 110,
+              ),
+              const SizedBox(height: 24),
+              const CircularProgressIndicator(color: AppColors.sageGreen),
+              const SizedBox(height: 16),
+              Text(
+                isFr ? 'Examen de votre spécimen...' : 'Examining your specimen...',
+                style: const TextStyle(
+                  fontSize: 14,
+                  fontWeight: FontWeight.w600,
+                  color: AppColors.darkGreen,
+                ),
+              ),
+            ],
+          ),
+        ),
+      );
+    }
+
+    final themeColor = _resolvedRarity?.color ?? AppColors.sageGreen;
     final activeQuest = ref.watch(activeQuestProvider);
     final bool isQuestMatch = activeQuest != null &&
         activeQuest.matchesPlant(
@@ -1119,10 +1232,10 @@ class _IdentificationResultScreenState extends ConsumerState<_IdentificationResu
                 decoration: BoxDecoration(
                   color: AppColors.mintLight,
                   borderRadius: BorderRadius.circular(16),
-                  border: Border.all(color: candidateRarity.color.withAlpha(160), width: 1.5),
+                  border: Border.all(color: themeColor.withAlpha(160), width: 1.5),
                   boxShadow: [
                     BoxShadow(
-                      color: candidateRarity.color.withAlpha(35),
+                      color: themeColor.withAlpha(35),
                       blurRadius: 10,
                       offset: const Offset(0, 3),
                     ),
@@ -1133,12 +1246,12 @@ class _IdentificationResultScreenState extends ConsumerState<_IdentificationResu
                     Container(
                       padding: const EdgeInsets.all(8),
                       decoration: BoxDecoration(
-                        color: candidateRarity.color.withAlpha(40),
+                        color: themeColor.withAlpha(40),
                         shape: BoxShape.circle,
                       ),
                       child: Icon(
                         Icons.auto_awesome_rounded,
-                        color: candidateRarity.color,
+                        color: themeColor,
                         size: 22,
                       ),
                     ),
@@ -1180,10 +1293,10 @@ class _IdentificationResultScreenState extends ConsumerState<_IdentificationResu
                 decoration: BoxDecoration(
                   color: Colors.white,
                   borderRadius: BorderRadius.circular(22),
-                  border: Border.all(color: candidateRarity.color.withAlpha(120), width: 2),
+                  border: Border.all(color: themeColor.withAlpha(120), width: 2),
                   boxShadow: [
                     BoxShadow(
-                      color: candidateRarity.color.withAlpha(40),
+                      color: themeColor.withAlpha(40),
                       blurRadius: 14,
                       offset: const Offset(0, 4),
                     ),
@@ -1235,22 +1348,63 @@ class _IdentificationResultScreenState extends ConsumerState<_IdentificationResu
                             runSpacing: 6,
                             crossAxisAlignment: WrapCrossAlignment.center,
                             children: [
-                              RarityBadge(rarity: candidateRarity, isFr: isFr),
-                              Container(
-                                padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
-                                decoration: BoxDecoration(
-                                  color: AppColors.butterYellow,
-                                  borderRadius: BorderRadius.circular(8),
-                                ),
-                                child: Text(
-                                  '+${candidateRarity.totalPoints} XP',
-                                  style: const TextStyle(
-                                    fontSize: 12,
-                                    fontWeight: FontWeight.w800,
-                                    color: AppColors.darkGreen,
+                              if (_resolvedRarity != null) ...[
+                                RarityBadge(rarity: _resolvedRarity!, isFr: isFr),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                                  decoration: BoxDecoration(
+                                    color: AppColors.butterYellow,
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Text(
+                                    '+${_resolvedRarity!.totalPoints} XP',
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w800,
+                                      color: AppColors.darkGreen,
+                                    ),
                                   ),
                                 ),
-                              ),
+                              ] else ...[
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
+                                  decoration: BoxDecoration(
+                                    color: AppColors.mintLight,
+                                    borderRadius: BorderRadius.circular(12),
+                                    border: Border.all(color: AppColors.sageGreen.withAlpha(120)),
+                                  ),
+                                  child: Row(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Text('🌿', style: TextStyle(fontSize: 12, height: 1.1)),
+                                      const SizedBox(width: 5),
+                                      Text(
+                                        isFr ? 'Spécimen repéré' : 'Specimen spotted',
+                                        style: const TextStyle(
+                                          fontSize: 12,
+                                          fontWeight: FontWeight.w800,
+                                          color: AppColors.darkGreen,
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                                Container(
+                                  padding: const EdgeInsets.symmetric(horizontal: 9, vertical: 4),
+                                  decoration: BoxDecoration(
+                                    color: AppColors.butterYellow,
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                  child: Text(
+                                    '+${DiscoveryRarity.basePoints} XP ${isFr ? 'base' : 'base'}',
+                                    style: const TextStyle(
+                                      fontSize: 12,
+                                      fontWeight: FontWeight.w800,
+                                      color: AppColors.darkGreen,
+                                    ),
+                                  ),
+                                ),
+                              ],
                             ],
                           ),
                         ],
@@ -1372,6 +1526,282 @@ class _IdentificationResultScreenState extends ConsumerState<_IdentificationResu
         ),
       ),
     );
+  }
+
+  Widget _buildAlreadyInCollectionScreen(
+    BuildContext context,
+    PlantCandidate candidate,
+    Discovery existing,
+    bool isFr,
+  ) {
+    final themeColor = existing.rarity.color;
+
+    return Scaffold(
+      backgroundColor: AppColors.cream,
+      appBar: AppBar(
+        backgroundColor: AppColors.cream,
+        elevation: 0,
+        foregroundColor: AppColors.darkGreen,
+        leading: IconButton(
+          icon: const Icon(Icons.arrow_back_rounded),
+          onPressed: () => ref.read(exploreProvider.notifier).reset(),
+        ),
+        title: Text(
+          isFr ? 'Déjà dans votre collection !' : 'Already in Collection!',
+          style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 18),
+        ),
+      ),
+      body: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(20, 8, 20, 28),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            // ─── 1. Warm Kid-Friendly Alert Pill ───────────────────────────
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 14),
+              decoration: BoxDecoration(
+                color: const Color(0xFFFFF9E6), // warm soft butter
+                borderRadius: BorderRadius.circular(18),
+                border: Border.all(color: const Color(0xFFFFD54F), width: 1.5),
+                boxShadow: [
+                  BoxShadow(
+                    color: const Color(0xFFFFA000).withAlpha(25),
+                    blurRadius: 10,
+                    offset: const Offset(0, 3),
+                  ),
+                ],
+              ),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Container(
+                    padding: const EdgeInsets.all(8),
+                    decoration: const BoxDecoration(
+                      color: Color(0xFFFFECB3),
+                      shape: BoxShape.circle,
+                    ),
+                    child: const Text('🌟', style: TextStyle(fontSize: 22)),
+                  ),
+                  const SizedBox(width: 12),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          isFr
+                              ? 'Oh, celle-ci fait déjà partie de ta collection !'
+                              : 'Ooo, that one already exists in your collection!',
+                          style: const TextStyle(
+                            fontWeight: FontWeight.w800,
+                            fontSize: 14.5,
+                            color: AppColors.darkGreen,
+                            height: 1.25,
+                          ),
+                        ),
+                        const SizedBox(height: 4),
+                        Text(
+                          isFr
+                              ? 'Tu as déjà découvert cette plante ! Elle est bien au chaud dans ton journal de nature.'
+                              : 'You already discovered this plant! It is safely kept in your Nature Journal.',
+                          style: const TextStyle(
+                            fontSize: 12.5,
+                            color: AppColors.secondaryText,
+                            height: 1.35,
+                            fontWeight: FontWeight.w500,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ).animate().scale(duration: 350.ms, curve: Curves.easeOutBack),
+
+            const SizedBox(height: 16),
+
+            // ─── 2. Specimen Preview Card ──────────────────────────────────
+            Container(
+              decoration: BoxDecoration(
+                color: Colors.white,
+                borderRadius: BorderRadius.circular(22),
+                border: Border.all(color: themeColor.withAlpha(120), width: 2),
+                boxShadow: [
+                  BoxShadow(
+                    color: themeColor.withAlpha(40),
+                    blurRadius: 14,
+                    offset: const Offset(0, 4),
+                  ),
+                ],
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  ClipRRect(
+                    borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
+                    child: AspectRatio(
+                      aspectRatio: 16 / 10,
+                      child: Image.file(
+                        File(widget.imageFile.path),
+                        fit: BoxFit.cover,
+                      ),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.all(16),
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          existing.commonName.isNotEmpty ? existing.commonName : existing.scientificName,
+                          style: Theme.of(context).textTheme.headlineSmall?.copyWith(
+                                fontWeight: FontWeight.w800,
+                                color: AppColors.darkGreen,
+                              ),
+                        ),
+                        const SizedBox(height: 2),
+                        Text(
+                          existing.scientificName,
+                          style: Theme.of(context).textTheme.bodyMedium?.copyWith(
+                                fontStyle: FontStyle.italic,
+                                color: AppColors.secondaryText,
+                              ),
+                        ),
+                        if (existing.family.isNotEmpty) ...[
+                          const SizedBox(height: 4),
+                          Text(
+                            isFr ? 'Famille : ${existing.family}' : 'Family: ${existing.family}',
+                            style: Theme.of(context).textTheme.bodySmall?.copyWith(color: AppColors.mutedText),
+                          ),
+                        ],
+                        const SizedBox(height: 10),
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            RarityBadge(rarity: existing.rarity, isFr: isFr),
+                            Container(
+                              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4.5),
+                              decoration: BoxDecoration(
+                                color: AppColors.mintLight,
+                                borderRadius: BorderRadius.circular(12),
+                                border: Border.all(color: AppColors.sageGreen.withAlpha(120)),
+                              ),
+                              child: Row(
+                                mainAxisSize: MainAxisSize.min,
+                                children: [
+                                  const Icon(Icons.check_circle_rounded, size: 14, color: AppColors.sageGreen),
+                                  const SizedBox(width: 5),
+                                  Text(
+                                    isFr ? 'Déjà collecté' : 'Already collected',
+                                    style: const TextStyle(
+                                      fontSize: 11.5,
+                                      fontWeight: FontWeight.w800,
+                                      color: AppColors.darkGreen,
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          ],
+                        ),
+                        const SizedBox(height: 10),
+                        Text(
+                          isFr
+                              ? 'Première observation le ${_formatDate(existing.discoveredAt, true)}'
+                              : 'First observed on ${_formatDate(existing.discoveredAt, false)}',
+                          style: const TextStyle(
+                            fontSize: 11.5,
+                            color: AppColors.mutedText,
+                            fontStyle: FontStyle.italic,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+
+            const SizedBox(height: 24),
+
+            // ─── 3. Friendly Mascot ─────────────────────────────────────────
+            Center(
+              child: SizedBox(
+                child: const MascotWithAccessory(
+                  expression: MascotExpression.happy,
+                  accessory: MascotAccessory.book,
+                  size: 100,
+                ),
+              ).animate(onPlay: (c) => c.repeat(reverse: true)).moveY(begin: 0, end: -6, duration: 1400.ms),
+            ),
+
+            const SizedBox(height: 24),
+
+            // ─── 4. Quick Actions ───────────────────────────────────────────
+            SizedBox(
+              width: double.infinity,
+              child: ElevatedButton.icon(
+                icon: const Icon(Icons.menu_book_rounded, color: Colors.white),
+                label: Text(
+                  isFr ? 'Consulter dans mon journal' : 'View in Nature Journal',
+                  style: const TextStyle(fontSize: 15, fontWeight: FontWeight.w800),
+                ),
+                style: ElevatedButton.styleFrom(
+                  backgroundColor: AppColors.sageGreen,
+                  foregroundColor: Colors.white,
+                  padding: const EdgeInsets.symmetric(vertical: 14),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                  elevation: 2,
+                ),
+                onPressed: () {
+                  Navigator.of(context).push(
+                    MaterialPageRoute(
+                      builder: (_) => DiscoveryDetailPage(
+                        discovery: existing,
+                        autoCelebrate: false, // No duplicate celebration fireworks
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+
+            const SizedBox(height: 10),
+
+            SizedBox(
+              width: double.infinity,
+              child: OutlinedButton.icon(
+                icon: const Icon(Icons.camera_alt_rounded, color: AppColors.darkGreen),
+                label: Text(
+                  isFr ? 'Chercher une autre plante' : 'Find another plant',
+                  style: const TextStyle(
+                    fontSize: 14,
+                    fontWeight: FontWeight.w700,
+                    color: AppColors.darkGreen,
+                  ),
+                ),
+                style: OutlinedButton.styleFrom(
+                  padding: const EdgeInsets.symmetric(vertical: 13),
+                  side: const BorderSide(color: AppColors.sageGreen, width: 1.5),
+                  shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                ),
+                onPressed: () {
+                  ref.read(exploreProvider.notifier).reset();
+                },
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  String _formatDate(DateTime dt, bool isFr) {
+    final day = dt.day.toString().padLeft(2, '0');
+    final month = dt.month.toString().padLeft(2, '0');
+    final year = dt.year;
+    return isFr ? '$day/$month/$year' : '$month/$day/$year';
   }
 }
 

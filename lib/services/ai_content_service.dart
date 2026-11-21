@@ -284,8 +284,8 @@ class DemoAiContentService implements AiContentService {
       ],
       safetyNote:
           '✅ Non-toxic and super gentle to touch! Munching on raw garden stems tastes very bitter and soapy, so save the lavender treats for baked cookies with an adult.',
-      rarity: DiscoveryRarity.rare,
-      rarityReason: 'Loves hot sun and rocky soil — wild lavender is a special treasure!',
+      rarity: DiscoveryRarity.uncommon,
+      rarityReason: 'Loves hot sun and rocky soil — a fragrant treasure in sunny gardens!',
     ),
     'trifolium repens': AiContent(
       introduction:
@@ -420,7 +420,7 @@ class DemoAiContentService implements AiContentService {
       ],
       safetyNote:
           '✅ Très douce et sans aucun danger à caresser ! Croquer une branche crue a un goût super amer et savonneux, alors réserve la lavande pour les sablés faits avec un grand.',
-      rarity: DiscoveryRarity.rare,
+      rarity: DiscoveryRarity.uncommon,
       rarityReason: 'Aime le plein soleil chaud et les sols caillouteux bien secs.',
     ),
     'monstera deliciosa': AiContent(

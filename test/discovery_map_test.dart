@@ -42,6 +42,16 @@ class _FakeDiscoveryService implements DiscoveryService {
       discoveries.where((d) => d.id == id).firstOrNull;
 
   @override
+  Future<Discovery?> findExistingDiscovery({
+    required String userId,
+    required String scientificName,
+    String commonName = '',
+  }) async {
+    final key = Discovery.makeSpeciesKey(scientificName: scientificName, commonName: commonName);
+    return discoveries.where((d) => d.speciesKey == key).firstOrNull;
+  }
+
+  @override
   Future<Discovery> saveDiscovery(Discovery discovery) async => discovery;
 
   @override
