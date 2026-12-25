@@ -40,11 +40,19 @@ final supabaseServiceProvider = Provider<SupabaseService>((ref) {
 });
 
 /// Provider for plant identification service.
-/// Uses real Pl@ntNet API when PLANTNET_API_KEY is set, otherwise falls back to demo.
+/// Uses real Pl@ntNet API (with Gemini Vision backup for Web CORS / network drops)
+/// when API keys are set, otherwise falls back to offline demo.
 final plantIdentificationServiceProvider = Provider<PlantIdentificationService>((ref) {
-  final plantNetKey = dotenv.env['PLANTNET_API_KEY'] ?? '';
+  final plantNetKey = (dotenv.env['PLANTNET_API_KEY'] ?? '').trim();
+  final geminiKey = (dotenv.env['GEMINI_API_KEY'] ?? '').trim();
   if (plantNetKey.isNotEmpty) {
-    return PlantNetIdentificationService(plantNetKey);
+    return PlantNetIdentificationService(
+      plantNetKey,
+      geminiApiKey: geminiKey,
+    );
+  }
+  if (geminiKey.isNotEmpty) {
+    return GeminiVisionPlantIdentificationService(geminiKey);
   }
   return DemoPlantIdentificationService();
 });

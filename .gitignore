@@ -48,3 +48,9 @@ app.*.map.json
 .widget_preview/
 
 .env
+
+#presentation et rapport 
+
+Mossy_Presentation_FR.pptx
+Mossy_Rapport_LaTeX_Overleaf.pdf
+Mossy_Rapport_LaTeX_Overleaf.zip

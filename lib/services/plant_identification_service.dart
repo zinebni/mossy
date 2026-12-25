@@ -1,5 +1,7 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
+import 'dart:ui' as ui;
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 import '../shared/models/identification_result.dart';
@@ -15,19 +17,78 @@ abstract class PlantIdentificationService {
 }
 
 // ============================================================================
-// REAL PLANTNET API IMPLEMENTATION
+// REAL PLANTNET API IMPLEMENTATION (WITH TRANSCODING, RETRY & GEMINI FALLBACK)
 // ============================================================================
 
-/// Production implementation that calls the Pl@ntNet REST API directly.
-/// Requires a valid [apiKey] from https://my-api.plantnet.org
+/// Production implementation that calls the Pl@ntNet REST API directly,
+/// automatically transcoding unsupported image formats (WebP, HEIC, BMP, GIF)
+/// to PNG, retrying transient network/DNS drops, and falling back to
+/// [GeminiVisionPlantIdentificationService] when browser CORS or server errors
+/// block Pl@ntNet (e.g. on Flutter Web localhost).
 class PlantNetIdentificationService implements PlantIdentificationService {
   final String apiKey;
+  final String geminiApiKey;
 
   static const String _baseUrl = 'https://my-api.plantnet.org/v2/identify/all';
   static const int _maxCandidates = 5;
-  static const Duration _timeout = Duration(seconds: 30);
+  static const Duration _perAttemptTimeout = Duration(seconds: 14);
 
-  PlantNetIdentificationService(this.apiKey);
+  PlantNetIdentificationService(
+    this.apiKey, {
+    this.geminiApiKey = '',
+  });
+
+  static bool _isJpeg(Uint8List bytes) =>
+      bytes.length >= 3 &&
+      bytes[0] == 0xFF &&
+      bytes[1] == 0xD8 &&
+      bytes[2] == 0xFF;
+
+  static bool _isPng(Uint8List bytes) =>
+      bytes.length >= 8 &&
+      bytes[0] == 0x89 &&
+      bytes[1] == 0x50 &&
+      bytes[2] == 0x4E &&
+      bytes[3] == 0x47;
+
+  /// Pl@ntNet v2 strictly accepts JPEG or PNG buffers (`HTTP 400` otherwise).
+  /// Converts WebP, HEIC, BMP, or GIF images to valid PNG bytes in memory.
+  static Future<(Uint8List, String, String)> ensureSupportedFormat(
+    Uint8List bytes,
+    String fileName,
+  ) async {
+    if (_isJpeg(bytes)) {
+      return (bytes, 'specimen.jpg', 'image/jpeg');
+    }
+    if (_isPng(bytes)) {
+      return (bytes, 'specimen.png', 'image/png');
+    }
+
+    try {
+      final codec = await ui.instantiateImageCodec(bytes);
+      final frame = await codec.getNextFrame();
+      final byteData = await frame.image.toByteData(format: ui.ImageByteFormat.png);
+      frame.image.dispose();
+      codec.dispose();
+      if (byteData != null && byteData.lengthInBytes > 0) {
+        final pngBytes = byteData.buffer.asUint8List(
+          byteData.offsetInBytes,
+          byteData.lengthInBytes,
+        );
+        debugPrint(
+          '[PlantNet] Transcoded unsupported image format (${bytes.length}B) -> PNG (${pngBytes.length}B)',
+        );
+        return (pngBytes, 'specimen.png', 'image/png');
+      }
+    } catch (e) {
+      debugPrint('[PlantNet] Could not transcode image buffer: $e');
+    }
+
+    final safeName = fileName.isNotEmpty && fileName.contains('.')
+        ? fileName
+        : 'specimen.jpg';
+    return (bytes, safeName, 'image/jpeg');
+  }
 
   @override
   Future<IdentificationResult> identifyPlant(
@@ -36,6 +97,10 @@ class PlantNetIdentificationService implements PlantIdentificationService {
     String language = 'en',
   }) async {
     if (apiKey.isEmpty) {
+      if (geminiApiKey.isNotEmpty) {
+        return await GeminiVisionPlantIdentificationService(geminiApiKey)
+            .identifyPlant(imageBytes, fileName, language: language);
+      }
       debugPrint('[PlantNet] No API key — falling back to demo service.');
       return await DemoPlantIdentificationService().identifyPlant(
         imageBytes,
@@ -44,68 +109,104 @@ class PlantNetIdentificationService implements PlantIdentificationService {
       );
     }
 
-    try {
-      final langCode = language.startsWith('fr') ? 'fr' : 'en';
-      final uri = Uri.parse('$_baseUrl?api-key=$apiKey&nb-results=$_maxCandidates&lang=$langCode');
+    final (normalizedBytes, normalizedName, mimeType) =
+        await ensureSupportedFormat(imageBytes, fileName);
 
-      final request = http.MultipartRequest('POST', uri);
+    final langCode = language.startsWith('fr') ? 'fr' : 'en';
+    final uri = Uri.parse(
+      '$_baseUrl?api-key=$apiKey&nb-results=$_maxCandidates&lang=$langCode',
+    );
 
-      // Determine MIME type from file extension
-      final ext = fileName.split('.').last.toLowerCase();
-      final mimeType = ext == 'png'
-          ? 'image/png'
-          : ext == 'webp'
-              ? 'image/webp'
-              : 'image/jpeg';
+    // On Web, fail over immediately on CORS error; on Native, retry transient DNS/TCP drops.
+    final int maxAttempts = kIsWeb ? 1 : 2;
+    Map<String, dynamic>? lastErrorPayload;
 
-      request.files.add(
-        http.MultipartFile.fromBytes(
-          'images',
-          imageBytes,
-          filename: fileName,
-        ),
-      );
-      request.fields['organs'] = 'auto';
-
-      debugPrint('[PlantNet] Sending ${imageBytes.length} bytes ($mimeType) to PlantNet API...');
-
-      final streamedResponse = await request.send().timeout(_timeout);
-      final response = await http.Response.fromStream(streamedResponse);
-
-      debugPrint('[PlantNet] Response status: ${response.statusCode}');
-
-      if (response.statusCode == 200) {
-        return _parseSuccessResponse(response.body);
-      } else if (response.statusCode == 404) {
-        // 404 from PlantNet means no match found
-        return IdentificationResult(
-          status: IdentificationStatus.notFound,
-          candidates: const [],
-          bestMatch: null,
-          rawResponse: {'error': 'no_match', 'status': 404},
+    for (int attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        final request = http.MultipartRequest('POST', uri);
+        request.files.add(
+          http.MultipartFile.fromBytes(
+            'images',
+            normalizedBytes,
+            filename: normalizedName,
+          ),
         );
-      } else {
-        debugPrint('[PlantNet] API error ${response.statusCode}: ${response.body}');
-        return IdentificationResult(
-          status: IdentificationStatus.error,
-          candidates: const [],
-          bestMatch: null,
-          rawResponse: {
+        request.fields['organs'] = 'auto';
+
+        debugPrint(
+          '[PlantNet] Attempt $attempt/$maxAttempts: sending ${normalizedBytes.length} bytes ($mimeType)...',
+        );
+
+        final streamedResponse =
+            await request.send().timeout(_perAttemptTimeout);
+        final response = await http.Response.fromStream(streamedResponse);
+
+        debugPrint('[PlantNet] Response status: ${response.statusCode}');
+
+        if (response.statusCode == 200) {
+          return _parseSuccessResponse(response.body);
+        } else if (response.statusCode == 404) {
+          // 404 from PlantNet means the image was analyzed and no plant species matched
+          return const IdentificationResult(
+            status: IdentificationStatus.notFound,
+            candidates: [],
+            bestMatch: null,
+            rawResponse: {'error': 'no_match', 'status': 404},
+          );
+        } else {
+          debugPrint(
+            '[PlantNet] API error ${response.statusCode}: ${response.body}',
+          );
+          lastErrorPayload = {
             'error': 'api_error',
             'status': response.statusCode,
             'body': response.body,
-          },
-        );
+          };
+          // Retry only on transient server/rate errors (408, 429, 5xx)
+          final retryable = response.statusCode == 408 ||
+              response.statusCode == 429 ||
+              response.statusCode >= 500;
+          if (!retryable || attempt == maxAttempts) {
+            break;
+          }
+        }
+      } catch (e) {
+        debugPrint('[PlantNet] Attempt $attempt exception: $e');
+        lastErrorPayload = {'error': e.toString()};
+        if (attempt == maxAttempts) {
+          break;
+        }
       }
-    } on Exception catch (e) {
-      debugPrint('[PlantNet] Exception during identification: $e');
-      return IdentificationResult(
-        status: IdentificationStatus.error,
-        candidates: const [],
-        bestMatch: null,
-        rawResponse: {'error': e.toString()},
-      );
+
+      // Brief backoff before retry on transient network/DNS drop
+      await Future.delayed(const Duration(milliseconds: 700));
     }
+
+    // If Pl@ntNet could not be reached or blocked by browser CORS (403 / ClientException),
+    // seamlessly fall back to Gemini multimodal botanical identification if configured.
+    if (geminiApiKey.isNotEmpty) {
+      debugPrint(
+        '[PlantNet] Falling back to Gemini Vision botanical identification...',
+      );
+      final fallbackResult =
+          await GeminiVisionPlantIdentificationService(geminiApiKey)
+              .identifyPlant(
+        normalizedBytes,
+        normalizedName,
+        language: language,
+        mimeTypeOverride: mimeType,
+      );
+      if (fallbackResult.status != IdentificationStatus.error) {
+        return fallbackResult;
+      }
+    }
+
+    return IdentificationResult(
+      status: IdentificationStatus.error,
+      candidates: const [],
+      bestMatch: null,
+      rawResponse: lastErrorPayload ?? const {'error': 'unknown_error'},
+    );
   }
 
   IdentificationResult _parseSuccessResponse(String body) {
@@ -133,10 +234,12 @@ class PlantNetIdentificationService implements PlantIdentificationService {
         // Extract image URL from PlantNet result if available
         final images = r['images'] as List<dynamic>? ?? [];
         String? imageUrl;
-        if (images.isNotEmpty) {
-          final firstImage = images.first as Map<String, dynamic>? ?? {};
-          final url2m = firstImage['url'] as Map<String, dynamic>? ?? {};
-          imageUrl = url2m['m'] as String? ?? url2m['o'] as String?;
+        if (images.isNotEmpty && images.first is Map<String, dynamic>) {
+          final firstImage = images.first as Map<String, dynamic>;
+          final url2m = firstImage['url'];
+          if (url2m is Map<String, dynamic>) {
+            imageUrl = url2m['m'] as String? ?? url2m['o'] as String?;
+          }
         }
 
         return PlantCandidate(
@@ -148,7 +251,6 @@ class PlantNetIdentificationService implements PlantIdentificationService {
         );
       }).toList();
 
-      // Sort by score descending (should already be sorted by API)
       candidates.sort((a, b) => b.score.compareTo(a.score));
 
       if (candidates.isEmpty) {
@@ -156,25 +258,250 @@ class PlantNetIdentificationService implements PlantIdentificationService {
           status: IdentificationStatus.notFound,
           candidates: const [],
           bestMatch: null,
-          rawResponse: jsonDecode(body) as Map<String, dynamic>,
+          rawResponse: json,
         );
       }
 
       final best = candidates.first;
+      // Keep low-score botanical matches as uncertain rather than discarding them
+      if (best.score < 0.08) {
+        return IdentificationResult(
+          status: IdentificationStatus.notFound,
+          candidates: const [],
+          bestMatch: null,
+          rawResponse: json,
+        );
+      }
+
       final status = best.score >= 0.75
           ? IdentificationStatus.identified
-          : best.score >= 0.3
-              ? IdentificationStatus.uncertain
-              : IdentificationStatus.notFound;
+          : IdentificationStatus.uncertain;
 
       return IdentificationResult(
         status: status,
         candidates: candidates,
         bestMatch: best,
-        rawResponse: jsonDecode(body) as Map<String, dynamic>,
+        rawResponse: json,
       );
     } catch (e) {
       debugPrint('[PlantNet] Failed to parse response: $e');
+      return IdentificationResult(
+        status: IdentificationStatus.error,
+        candidates: const [],
+        bestMatch: null,
+        rawResponse: {'parse_error': e.toString()},
+      );
+    }
+  }
+}
+
+// ============================================================================
+// GEMINI VISION MULTIMODAL FALLBACK (CORS-SAFE ON WEB + NETWORK BACKUP)
+// ============================================================================
+
+/// Identifies plant species using Google Gemini multimodal vision.
+/// Supports direct browser CORS on Flutter Web and handles WebP/JPEG/PNG natively.
+class GeminiVisionPlantIdentificationService
+    implements PlantIdentificationService {
+  final String apiKey;
+
+  static const List<String> _visionModels = [
+    'gemini-3.5-flash-lite',
+    'gemini-flash-lite-latest',
+  ];
+  static const Duration _timeout = Duration(seconds: 15);
+
+  GeminiVisionPlantIdentificationService(this.apiKey);
+
+  @override
+  Future<IdentificationResult> identifyPlant(
+    Uint8List imageBytes,
+    String fileName, {
+    String language = 'en',
+    String? mimeTypeOverride,
+  }) async {
+    if (apiKey.isEmpty) {
+      return const IdentificationResult(
+        status: IdentificationStatus.error,
+        candidates: [],
+        bestMatch: null,
+      );
+    }
+
+    final isFrench = language.startsWith('fr');
+    final ext = fileName.split('.').last.toLowerCase();
+    final mimeType = mimeTypeOverride ??
+        (ext == 'png'
+            ? 'image/png'
+            : ext == 'webp'
+                ? 'image/webp'
+                : 'image/jpeg');
+
+    final prompt = '''
+You are an expert botanist classifying a user photograph.
+1. Determine if this image clearly shows a real plant, flower, leaf, tree, moss, fern, cactus, or botanical specimen.
+2. If there is NO plant in the photo (e.g. only a person, animal, blank wall, furniture, car, screen without plant), set "isPlant": false and "candidates": [].
+3. If there IS a plant, set "isPlant": true and return up to 3 ranked botanical species candidates, with "commonName" written in ${isFrench ? 'FRENCH' : 'ENGLISH'}, "scientificName" without author citation (binomial name only, e.g. "Bellis perennis"), botanical "family" (e.g. "Asteraceae"), and confidence "score" between 0.0 and 1.0.
+
+Return ONLY valid JSON matching this schema:
+{
+  "isPlant": true,
+  "candidates": [
+    {
+      "scientificName": "Bellis perennis",
+      "commonName": "${isFrench ? 'Pâquerette' : 'Common Daisy'}",
+      "family": "Asteraceae",
+      "score": 0.92
+    }
+  ]
+}
+''';
+
+    final base64Image = base64Encode(imageBytes);
+    Map<String, dynamic>? lastError;
+
+    for (final model in _visionModels) {
+      try {
+        final url =
+            'https://generativelanguage.googleapis.com/v1beta/models/$model:generateContent?key=$apiKey';
+
+        final response = await http
+            .post(
+              Uri.parse(url),
+              headers: const {'Content-Type': 'application/json'},
+              body: jsonEncode({
+                'contents': [
+                  {
+                    'parts': [
+                      {
+                        'inline_data': {
+                          'mime_type': mimeType,
+                          'data': base64Image,
+                        },
+                      },
+                      {'text': prompt},
+                    ],
+                  },
+                ],
+                'generationConfig': {
+                  'temperature': 0.1,
+                  'maxOutputTokens': 500,
+                  'responseMimeType': 'application/json',
+                },
+              }),
+            )
+            .timeout(_timeout);
+
+        if (response.statusCode == 200) {
+          return _parseGeminiVisionResponse(response.body);
+        } else {
+          debugPrint(
+            '[GeminiVision] Model $model returned ${response.statusCode}',
+          );
+          lastError = {
+            'status': response.statusCode,
+            'body': response.body,
+          };
+        }
+      } catch (e) {
+        debugPrint('[GeminiVision] Exception with $model: $e');
+        lastError = {'error': e.toString()};
+      }
+    }
+
+    return IdentificationResult(
+      status: IdentificationStatus.error,
+      candidates: const [],
+      bestMatch: null,
+      rawResponse: lastError,
+    );
+  }
+
+  IdentificationResult _parseGeminiVisionResponse(String body) {
+    try {
+      final outer = jsonDecode(body) as Map<String, dynamic>;
+      final outerCandidates = outer['candidates'] as List<dynamic>? ?? [];
+      if (outerCandidates.isEmpty) {
+        return const IdentificationResult(
+          status: IdentificationStatus.error,
+          candidates: [],
+          bestMatch: null,
+        );
+      }
+
+      final content =
+          outerCandidates.first['content'] as Map<String, dynamic>? ?? {};
+      final parts = content['parts'] as List<dynamic>? ?? [];
+      if (parts.isEmpty) {
+        return const IdentificationResult(
+          status: IdentificationStatus.error,
+          candidates: [],
+          bestMatch: null,
+        );
+      }
+
+      String rawText = (parts.first['text'] as String? ?? '').trim();
+      if (rawText.startsWith('```')) {
+        rawText = rawText
+            .replaceFirst(RegExp(r'^```(?:json)?\s*'), '')
+            .replaceFirst(RegExp(r'\s*```$'), '');
+      }
+
+      final parsed = jsonDecode(rawText) as Map<String, dynamic>;
+      final isPlant = parsed['isPlant'] as bool? ?? false;
+      final rawList = parsed['candidates'] as List<dynamic>? ?? [];
+
+      if (!isPlant || rawList.isEmpty) {
+        return IdentificationResult(
+          status: IdentificationStatus.notFound,
+          candidates: const [],
+          bestMatch: null,
+          rawResponse: parsed,
+        );
+      }
+
+      final candidates = rawList
+          .whereType<Map<String, dynamic>>()
+          .map((item) {
+            final sci =
+                (item['scientificName'] as String? ?? '').trim();
+            final common =
+                (item['commonName'] as String? ?? sci).trim();
+            final fam = (item['family'] as String? ?? '').trim();
+            final score =
+                ((item['score'] as num?)?.toDouble() ?? 0.85).clamp(0.0, 1.0);
+            return PlantCandidate(
+              scientificName: sci.isNotEmpty ? sci : 'Unknown',
+              commonName: common.isNotEmpty ? common : sci,
+              family: fam,
+              score: score,
+            );
+          })
+          .where((c) => c.scientificName != 'Unknown')
+          .toList();
+
+      if (candidates.isEmpty) {
+        return IdentificationResult(
+          status: IdentificationStatus.notFound,
+          candidates: const [],
+          bestMatch: null,
+          rawResponse: parsed,
+        );
+      }
+
+      candidates.sort((a, b) => b.score.compareTo(a.score));
+      final best = candidates.first;
+
+      return IdentificationResult(
+        status: best.score >= 0.7
+            ? IdentificationStatus.identified
+            : IdentificationStatus.uncertain,
+        candidates: candidates,
+        bestMatch: best,
+        rawResponse: {'provider': 'gemini_vision', ...parsed},
+      );
+    } catch (e) {
+      debugPrint('[GeminiVision] Parse error: $e');
       return IdentificationResult(
         status: IdentificationStatus.error,
         candidates: const [],

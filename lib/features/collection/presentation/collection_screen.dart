@@ -1,6 +1,4 @@
-﻿import 'dart:io';
-import 'package:cached_network_image/cached_network_image.dart';
-import 'package:flutter/material.dart';
+﻿import 'package:flutter/material.dart';
 import 'package:flutter_animate/flutter_animate.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:go_router/go_router.dart';
@@ -10,12 +8,12 @@ import 'package:intl/intl.dart';
 import '../../../core/theme/app_colors.dart';
 import '../../../core/widgets/mossy_card.dart';
 import '../../../l10n/app_localizations.dart';
-import '../../../services/image_storage_service.dart';
 import '../../../shared/models/discovery.dart';
 import '../../../shared/models/achievement.dart';
 import '../../../shared/models/garden_state.dart';
 import '../../../shared/widgets/celebration_dialogs.dart';
 import '../../../shared/widgets/rarity_widgets.dart';
+import '../../../shared/widgets/specimen_image.dart';
 import '../../../shared/providers/app_providers.dart';
 import '../../../shared/providers/auth_provider.dart';
 
@@ -461,54 +459,11 @@ class _PlantImage extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    Widget imageWidget;
-
-    if (url.startsWith('http://') || url.startsWith('https://')) {
-      imageWidget = CachedNetworkImage(
-        imageUrl: url,
-        fit: fit,
-        memCacheWidth: memCacheWidth,
-        placeholder: (_, __) => Container(
-          color: AppColors.mintLight,
-          child: const Center(
-            child: SizedBox(
-              width: 24,
-              height: 24,
-              child: CircularProgressIndicator(strokeWidth: 2, color: AppColors.sageGreen),
-            ),
-          ),
-        ),
-        errorWidget: (_, __, ___) => Container(
-          color: AppColors.mintLight,
-          child: const Center(
-            child: Icon(Icons.eco_rounded, color: AppColors.sageGreen, size: 36),
-          ),
-        ),
-      );
-    } else {
-      final cleanPath = ImageStorageService.resolveImagePathSync(url);
-      final file = File(cleanPath);
-      if (file.existsSync()) {
-        imageWidget = Image.file(
-          file,
-          fit: fit,
-          cacheWidth: memCacheWidth,
-          errorBuilder: (_, __, ___) => Container(
-            color: AppColors.mintLight,
-            child: const Center(
-              child: Icon(Icons.eco_rounded, color: AppColors.sageGreen, size: 36),
-            ),
-          ),
-        );
-      } else {
-        imageWidget = Container(
-          color: AppColors.mintLight,
-          child: const Center(
-            child: Icon(Icons.eco_rounded, color: AppColors.sageGreen, size: 36),
-          ),
-        );
-      }
-    }
+    final Widget imageWidget = SpecimenImage(
+      imagePath: url,
+      fit: fit,
+      memCacheWidth: memCacheWidth,
+    );
 
     if (heroTag != null && heroTag!.isNotEmpty) {
       return Hero(
@@ -1043,8 +998,14 @@ class _DetailState extends ConsumerState<DiscoveryDetailPage> {
     final picked = await cameraService.pickImage(source);
     if (picked == null) return;
 
-    // Save locally
-    String newPath = await imageStorage.saveLocalSpecimen(picked.path, _d.id);
+    final pickedBytes = await picked.readAsBytes();
+
+    // Save locally (or persistent data URI on Web)
+    String newPath = await imageStorage.saveLocalSpecimen(
+      picked.path,
+      _d.id,
+      imageBytes: pickedBytes,
+    );
 
     // Sync to cloud if authenticated
     final auth = ref.read(authProvider);
@@ -1054,6 +1015,7 @@ class _DetailState extends ConsumerState<DiscoveryDetailPage> {
         localPath: newPath,
         discoveryId: _d.id,
         userId: userId,
+        imageBytes: pickedBytes,
       );
       if (cloudUrl != null && cloudUrl.isNotEmpty) {
         newPath = cloudUrl;

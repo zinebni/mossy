@@ -17,6 +17,7 @@ import '../../../shared/widgets/mascot/mascot_with_accessory.dart';
 import '../../../shared/widgets/mascot/mossy_mascot.dart';
 import '../../../shared/widgets/rarity_widgets.dart';
 import '../../../shared/widgets/celebration_dialogs.dart';
+import '../../../shared/widgets/specimen_image.dart';
 import '../../adventures/presentation/widgets/challenge_detail_sheet.dart';
 
 class HomeScreen extends ConsumerStatefulWidget {
@@ -679,19 +680,19 @@ class _HomeScreenState extends ConsumerState<HomeScreen> {
                               child: Stack(
                                 fit: StackFit.expand,
                                 children: [
-                                  d.imagePath.startsWith('http')
-                                      ? Image.network(
-                                          d.imagePath,
-                                          fit: BoxFit.cover,
-                                          errorBuilder: (_, __, ___) => Container(
-                                            color: AppColors.mintGreen,
-                                            child: const Icon(Icons.eco_rounded, color: AppColors.sageGreen),
-                                          ),
-                                        )
-                                      : Container(
-                                          color: AppColors.mintGreen,
-                                          child: const Icon(Icons.eco_rounded, color: AppColors.sageGreen),
-                                        ),
+                                  SpecimenImage(
+                                    imagePath: d.imagePath,
+                                    fit: BoxFit.cover,
+                                    useCachedNetwork: false,
+                                    placeholder: Container(
+                                      color: AppColors.mintGreen,
+                                      child: const Icon(Icons.eco_rounded, color: AppColors.sageGreen),
+                                    ),
+                                    errorWidget: Container(
+                                      color: AppColors.mintGreen,
+                                      child: const Icon(Icons.eco_rounded, color: AppColors.sageGreen),
+                                    ),
+                                  ),
                                   // Top-left compact rarity badge
                                   Positioned(
                                     top: 6,

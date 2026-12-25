@@ -1,4 +1,3 @@
-import 'dart:io';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
 import 'package:flutter_map/flutter_map.dart';
@@ -12,6 +11,7 @@ import '../../../shared/models/discovery.dart';
 import '../../../shared/models/discovery_rarity.dart';
 import '../../../shared/providers/app_providers.dart';
 import '../../../shared/widgets/rarity_widgets.dart';
+import '../../../shared/widgets/specimen_image.dart';
 import '../../collection/presentation/collection_screen.dart';
 
 /// Real OpenStreetMap explorer showing where the authenticated user discovered their plants.
@@ -622,22 +622,13 @@ class _PlantMapMarker extends StatelessWidget {
   }
 
   Widget _buildPlantThumbnail(String path, DiscoveryRarity rarity) {
-    if (path.startsWith('http')) {
-      return Image.network(
-        path,
-        fit: BoxFit.cover,
-        errorBuilder: (_, __, ___) => _fallback(rarity),
-      );
-    }
-    final file = File(path);
-    if (file.existsSync()) {
-      return Image.file(
-        file,
-        fit: BoxFit.cover,
-        errorBuilder: (_, __, ___) => _fallback(rarity),
-      );
-    }
-    return _fallback(rarity);
+    return SpecimenImage(
+      imagePath: path,
+      fit: BoxFit.cover,
+      useCachedNetwork: false,
+      placeholder: _fallback(rarity),
+      errorWidget: _fallback(rarity),
+    );
   }
 
   Widget _fallback(DiscoveryRarity rarity) {
@@ -931,22 +922,13 @@ class _DiscoveryMapPreviewCard extends StatelessWidget {
   }
 
   Widget _buildImage(String path, DiscoveryRarity rarity) {
-    if (path.startsWith('http')) {
-      return Image.network(
-        path,
-        fit: BoxFit.cover,
-        errorBuilder: (_, __, ___) => _fallback(rarity),
-      );
-    }
-    final file = File(path);
-    if (file.existsSync()) {
-      return Image.file(
-        file,
-        fit: BoxFit.cover,
-        errorBuilder: (_, __, ___) => _fallback(rarity),
-      );
-    }
-    return _fallback(rarity);
+    return SpecimenImage(
+      imagePath: path,
+      fit: BoxFit.cover,
+      useCachedNetwork: false,
+      placeholder: _fallback(rarity),
+      errorWidget: _fallback(rarity),
+    );
   }
 
   Widget _fallback(DiscoveryRarity rarity) {

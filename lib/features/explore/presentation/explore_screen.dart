@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_animate/flutter_animate.dart';
@@ -16,6 +15,7 @@ import '../../../services/supabase_service.dart';
 import '../../../shared/models/discovery.dart';
 import '../../../shared/models/discovery_rarity.dart';
 import '../../../shared/widgets/rarity_widgets.dart';
+import '../../../shared/widgets/specimen_image.dart';
 import '../../../shared/models/identification_result.dart';
 import '../../../shared/models/plant_candidate.dart';
 import '../../../shared/providers/app_providers.dart';
@@ -87,9 +87,12 @@ class ExploreNotifier extends StateNotifier<ExploreState> {
       final service = _ref.read(plantIdentificationServiceProvider);
       final currentLocale = _ref.read(localeProvider);
       final bytes = await image.readAsBytes();
+      final safeName = (image.name.isNotEmpty && image.name.contains('.'))
+          ? image.name
+          : 'specimen.jpg';
       final result = await service.identifyPlant(
         bytes,
-        image.name,
+        safeName,
         language: currentLocale.languageCode,
       );
 
@@ -504,10 +507,10 @@ class _ImagePreviewScreen extends ConsumerWidget {
       body: Column(
         children: [
           Expanded(
-            child: Image.file(
-              File(imageFile.path),
+            child: XFileImage(
+              file: imageFile,
               fit: BoxFit.contain,
-              errorBuilder: (_, __, ___) => const Center(
+              errorWidget: const Center(
                 child: Icon(Icons.broken_image_rounded, color: Colors.white54, size: 64),
               ),
             ),
@@ -873,9 +876,14 @@ class _IdentificationResultScreenState extends ConsumerState<_IdentificationResu
       }
 
       final discoveryId = const Uuid().v4();
+      final imageBytes = await widget.imageFile.readAsBytes();
 
-      // 1. Copy high-res image to persistent documents directory
-      String persistentImagePath = await imageStorage.saveLocalSpecimen(widget.imageFile.path, discoveryId);
+      // 1. Copy high-res image to persistent documents directory (or persistent data URI on Web)
+      String persistentImagePath = await imageStorage.saveLocalSpecimen(
+        widget.imageFile.path,
+        discoveryId,
+        imageBytes: imageBytes,
+      );
 
       // 2. If authenticated, optionally upload to Supabase storage bucket
       if (currentUser != null) {
@@ -886,6 +894,7 @@ class _IdentificationResultScreenState extends ConsumerState<_IdentificationResu
           localPath: persistentImagePath,
           discoveryId: discoveryId,
           userId: currentUser.id,
+          imageBytes: imageBytes,
         );
         if (cloudUrl != null && cloudUrl.isNotEmpty) {
           persistentImagePath = cloudUrl;
@@ -1032,6 +1041,8 @@ class _IdentificationResultScreenState extends ConsumerState<_IdentificationResu
         (widget.result.candidates.isNotEmpty ? widget.result.candidates.first : null);
 
     if (candidate == null) {
+      final isServiceError = widget.result.status == IdentificationStatus.error;
+
       return Scaffold(
         backgroundColor: AppColors.cream,
         appBar: AppBar(
@@ -1048,14 +1059,18 @@ class _IdentificationResultScreenState extends ConsumerState<_IdentificationResu
             child: Column(
               mainAxisAlignment: MainAxisAlignment.center,
               children: [
-                const MascotWithAccessory(
-                  expression: MascotExpression.curious,
+                MascotWithAccessory(
+                  expression: isServiceError
+                      ? MascotExpression.surprised
+                      : MascotExpression.curious,
                   accessory: MascotAccessory.magnifyingGlass,
                   size: 130,
                 ),
                 const SizedBox(height: 24),
                 Text(
-                  isFr ? 'Aucune plante reconnue' : 'No plant detected',
+                  isServiceError
+                      ? (isFr ? 'Problème de connexion' : 'Connection hiccup')
+                      : (isFr ? 'Aucune plante reconnue' : 'No plant detected'),
                   style: Theme.of(context).textTheme.headlineSmall?.copyWith(
                         fontWeight: FontWeight.w800,
                         color: AppColors.darkGreen,
@@ -1064,24 +1079,50 @@ class _IdentificationResultScreenState extends ConsumerState<_IdentificationResu
                 ),
                 const SizedBox(height: 12),
                 Text(
-                  isFr
-                      ? 'Mossy n\'a pas pu identifier clairement cette plante. Rapprochez-vous avec une belle lumière naturelle sur les feuilles ou les fleurs !'
-                      : 'Mossy could not clearly identify a plant in this photo. Try taking a closer, well-lit photo of the leaves or flowers!',
+                  isServiceError
+                      ? (isFr
+                          ? 'Mossy n\'a pas pu joindre le serveur d\'identification botanique. Vérifiez votre connexion Wi-Fi ou mobile, puis appuyez sur Réessayer !'
+                          : 'Mossy could not reach the botanical identification service. Check your internet connection and tap Retry!')
+                      : (isFr
+                          ? 'Mossy n\'a pas pu identifier clairement cette plante. Rapprochez-vous avec une belle lumière naturelle sur les feuilles ou les fleurs !'
+                          : 'Mossy could not clearly identify a plant in this photo. Try taking a closer, well-lit photo of the leaves or flowers!'),
                   style: const TextStyle(fontSize: 14, color: AppColors.secondaryText, height: 1.4),
                   textAlign: TextAlign.center,
                 ),
                 const SizedBox(height: 28),
-                ElevatedButton.icon(
-                  icon: const Icon(Icons.camera_alt_rounded),
-                  label: Text(isFr ? 'Prendre une autre photo' : 'Try Another Photo'),
-                  style: ElevatedButton.styleFrom(
-                    backgroundColor: AppColors.sageGreen,
-                    foregroundColor: Colors.white,
-                    padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                if (isServiceError) ...[
+                  ElevatedButton.icon(
+                    icon: const Icon(Icons.refresh_rounded),
+                    label: Text(isFr ? 'Réessayer l\'identification' : 'Retry Identification'),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: AppColors.sageGreen,
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                    ),
+                    onPressed: () => ref.read(exploreProvider.notifier).identify(),
                   ),
-                  onPressed: () => ref.read(exploreProvider.notifier).reset(),
-                ),
+                  const SizedBox(height: 12),
+                  TextButton.icon(
+                    icon: const Icon(Icons.camera_alt_outlined, size: 18),
+                    label: Text(isFr ? 'Choisir une autre photo' : 'Choose Another Photo'),
+                    style: TextButton.styleFrom(
+                      foregroundColor: AppColors.darkGreen,
+                    ),
+                    onPressed: () => ref.read(exploreProvider.notifier).reset(),
+                  ),
+                ] else
+                  ElevatedButton.icon(
+                    icon: const Icon(Icons.camera_alt_rounded),
+                    label: Text(isFr ? 'Prendre une autre photo' : 'Try Another Photo'),
+                    style: ElevatedButton.styleFrom(
+                      backgroundColor: AppColors.sageGreen,
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 14),
+                      shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
+                    ),
+                    onPressed: () => ref.read(exploreProvider.notifier).reset(),
+                  ),
               ],
             ),
           ),
@@ -1309,8 +1350,8 @@ class _IdentificationResultScreenState extends ConsumerState<_IdentificationResu
                       borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
                       child: AspectRatio(
                         aspectRatio: 16 / 10,
-                        child: Image.file(
-                          File(widget.imageFile.path),
+                        child: XFileImage(
+                          file: widget.imageFile,
                           fit: BoxFit.cover,
                         ),
                       ),
@@ -1640,8 +1681,8 @@ class _IdentificationResultScreenState extends ConsumerState<_IdentificationResu
                     borderRadius: const BorderRadius.vertical(top: Radius.circular(20)),
                     child: AspectRatio(
                       aspectRatio: 16 / 10,
-                      child: Image.file(
-                        File(widget.imageFile.path),
+                      child: XFileImage(
+                        file: widget.imageFile,
                         fit: BoxFit.cover,
                       ),
                     ),

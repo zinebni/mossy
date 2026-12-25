@@ -1,0 +1,42 @@
+\babel@toc {french}{}\relax 
+\contentsline {chapter}{Remerciements}{i}{chapter*.1}%
+\contentsline {chapter}{R\'esum\'e}{ii}{chapter*.2}%
+\babel@toc {english}{}\relax 
+\contentsline {chapter}{Abstract}{iii}{chapter*.3}%
+\babel@toc {french}{}\relax 
+\contentsline {chapter}{Liste des figures}{vi}{chapter*.5}%
+\contentsline {chapter}{Liste des tableaux}{vii}{chapter*.6}%
+\contentsline {chapter}{Introduction G\'en\'erale}{1}{chapter*.7}%
+\contentsline {chapter}{\numberline {1}Probl\'ematique et Contexte}{2}{chapter.1}%
+\contentsline {section}{\numberline {1.1}\'Etat de l'art et Revue de Litt\'erature}{2}{section.1.1}%
+\contentsline {subsection}{\numberline {1.1.1}Technologies logicielles utilis\'ees}{2}{subsection.1.1.1}%
+\contentsline {subsection}{\numberline {1.1.2}Outils et m\'ethodologies}{2}{subsection.1.1.2}%
+\contentsline {subsection}{\numberline {1.1.3}Travaux similaires}{3}{subsection.1.1.3}%
+\contentsline {section}{\numberline {1.2}Probl\'ematique et Objectifs du Projet}{3}{section.1.2}%
+\contentsline {subsection}{\numberline {1.2.1}Probl\'ematique identifi\'ee}{3}{subsection.1.2.1}%
+\contentsline {subsection}{\numberline {1.2.2}Objectifs sp\'ecifiques}{4}{subsection.1.2.2}%
+\contentsline {chapter}{\numberline {2}M\'ethodologie}{5}{chapter.2}%
+\contentsline {section}{\numberline {2.1}Analyse des Besoins}{5}{section.2.1}%
+\contentsline {subsection}{\numberline {2.1.1}Acteurs du syst\`eme}{5}{subsection.2.1.1}%
+\contentsline {subsection}{\numberline {2.1.2}Cas d'utilisation principaux}{5}{subsection.2.1.2}%
+\contentsline {section}{\numberline {2.2}Conception}{6}{section.2.2}%
+\contentsline {subsection}{\numberline {2.2.1}Architecture en couches}{6}{subsection.2.2.1}%
+\contentsline {subsection}{\numberline {2.2.2}Analyse des acteurs et cas d'utilisation}{7}{subsection.2.2.2}%
+\contentsline {subsection}{\numberline {2.2.3}Mod\`ele de domaine}{7}{subsection.2.2.3}%
+\contentsline {subsection}{\numberline {2.2.4}Flux complet d'explorer une plante}{7}{subsection.2.2.4}%
+\contentsline {section}{\numberline {2.3}D\'eveloppement}{7}{section.2.3}%
+\contentsline {subsection}{\numberline {2.3.1}Gestion du versionnement}{7}{subsection.2.3.1}%
+\contentsline {subsection}{\numberline {2.3.2}Patrons de conception appliqu\'es}{8}{subsection.2.3.2}%
+\contentsline {chapter}{\numberline {3}R\'ealisation du Projet}{9}{chapter.3}%
+\contentsline {section}{\numberline {3.1}Structure du Projet}{9}{section.3.1}%
+\contentsline {section}{\numberline {3.2}Fonctionnalit\'es Impl\'ement\'ees}{10}{section.3.2}%
+\contentsline {subsection}{\numberline {3.2.1}Identification Botanique et Contr\^ole des Doublons}{10}{subsection.3.2.1}%
+\contentsline {subsection}{\numberline {3.2.2}Contes Po\'etiques et Vulgarisation IA (Gemini)}{10}{subsection.3.2.2}%
+\contentsline {subsection}{\numberline {3.2.3}Mascotte Vectorielle Vivante sur \texttt {CustomPainter}}{10}{subsection.3.2.3}%
+\contentsline {subsection}{\numberline {3.2.4}Recalcul Idempotent des Niveaux et R\'esilience}{11}{subsection.3.2.4}%
+\contentsline {section}{\numberline {3.3}D\'eploiement}{11}{section.3.3}%
+\contentsline {subsection}{\numberline {3.3.1}Configuration et Packaging iOS (Xcode / IPA)}{11}{subsection.3.3.1}%
+\contentsline {subsection}{\numberline {3.3.2}Configuration et Compilation Android (Gradle / APK)}{12}{subsection.3.3.2}%
+\contentsline {subsection}{\numberline {3.3.3}Int\'egration Continue (CI/CD)}{12}{subsection.3.3.3}%
+\contentsline {chapter}{Conclusion et Perspectives}{13}{chapter*.14}%
+\contentsline {chapter}{Annexe : Interfaces de l'Application}{14}{chapter*.15}%
